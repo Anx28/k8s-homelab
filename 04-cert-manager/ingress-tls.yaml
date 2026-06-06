@@ -1,0 +1,28 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: web-ingress
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-staging   # staging -> prod после зелёного пайплайна
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - app1.example.com
+        - app2.example.com
+      secretName: web-tls                                  # сюда cert-manager кладёт сертификат
+  rules:
+    - host: app1.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service: { name: web-a, port: { number: 80 } }
+    - host: app2.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service: { name: web-b, port: { number: 80 } }

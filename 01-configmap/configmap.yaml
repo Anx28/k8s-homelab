@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: web-content
+data:
+  index.html: |
+    <!DOCTYPE html>
+    <html>
+      <head><title>K8s ConfigMap</title></head>
+      <body>
+        <h1>Страница из ConfigMap</h1>
+        <p>Этот HTML живёт в ConfigMap, а не в образе nginx.</p>
+      </body>
+    </html>
