@@ -1,0 +1,34 @@
+# Восстановление реального IP клиента, когда перед кластером стоит Cloudflare-прокси.
+#
+# Без этого ingress-nginx видит адрес edge-ноды CF (104.x) вместо пользователя:
+# ломаются логи, rate-limit и IP-whitelist на Ingress.
+#
+# Применяется к ConfigMap контроллера ingress-nginx (имя/namespace зависят от установки:
+# при установке Helm-чартом это обычно ingress-nginx/ingress-nginx-controller).
+# После правки контроллер перечитывает конфиг сам, пересоздавать под не нужно.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ingress-nginx-controller
+  namespace: ingress-nginx
+data:
+  # доверять X-Forwarded-For / CF-Connecting-IP
+  use-forwarded-headers: "true"
+
+  # ...но ТОЛЬКО от источников из этого списка.
+  #
+  # Это главная строка файла. Если оставить дефолт (доверять всем) — любой, кто достучится
+  # до узла напрямую в обход CF, подставит себе в X-Forwarded-For любой IP:
+  # спуфится и лог, и whitelist, и rate-limit.
+  #
+  # Список актуализировать из первоисточника, не хардкодить из памяти:
+  #   curl -s https://www.cloudflare.com/ips-v4 | paste -sd, -
+  #   curl -s https://www.cloudflare.com/ips-v6 | paste -sd, -
+  proxy-real-ip-cidr: "<CLOUDFLARE_IPV4_RANGES>,<CLOUDFLARE_IPV6_RANGES>"
+
+  # не затирать цепочку XFF, а дополнять её
+  compute-full-forwarded-for: "true"
+
+# Проверка после применения:
+#   kubectl logs -n ingress-nginx deploy/ingress-nginx-controller --tail=20
+# В access-логе должен появиться реальный адрес клиента, а не 104.x.
