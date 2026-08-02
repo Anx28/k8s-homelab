@@ -1,0 +1,29 @@
+# Ingress + TLS от cert-manager.
+#
+# Экспортировано с живого кластера и санитизировано: домен заменён на
+# плейсхолдер, рантайм-поля и дефолты API-сервера убраны.
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+  name: n8n
+  namespace: n8n
+spec:
+  ingressClassName: nginx
+  rules:
+  - host: n8n.example.com
+    http:
+      paths:
+      - backend:
+          service:
+            name: n8n
+            port:
+              number: 5678
+        path: /
+        pathType: Prefix
+  tls:
+  - hosts:
+    - n8n.example.com
+    secretName: n8n-tls

@@ -22,10 +22,13 @@ edge-слоем Cloudflare перед кластером.
 - **Хранилище** - local-path-provisioner, динамические PVC.
 - **Edge** - Cloudflare-прокси в режиме Full (strict) с восстановлением реального IP клиента.
 
-**Что ещё крутится на этом же кластере** (манифесты не публикуются - содержат боевые данные и
-конфигурацию под конкретного потребителя): Vaultwarden, n8n в queue-режиме (Postgres + Redis
-как StatefulSet, main + воркеры), omniroute + open-webui, NocoDB с бэкап-CronJob. Кластер
-несёт постоянную нагрузку, а не поднят под демонстрацию.
+**n8n в queue-режиме** ([`07-n8n-queue-mode/`](./07-n8n-queue-mode)) - многосервисная stateful-нагрузка:
+Postgres и Redis как StatefulSet, n8n main + масштабируемые воркеры, общий Secret, зависимости
+через initContainer. Манифесты сняты с живого кластера, где связка работает больше месяца.
+
+**Что ещё крутится на этом же кластере**, но манифесты не публикуются - содержат боевые данные
+или конфигурацию под конкретного потребителя: Vaultwarden, open-webui, NocoDB. Кластер несёт
+постоянную нагрузку, а не поднят под демонстрацию.
 
 ---
 
@@ -57,6 +60,7 @@ Real-IP: контроллер доверяет X-Forwarded-For только из
 | `04-cert-manager/` | Автоматический TLS, ClusterIssuer, дисциплина staging → prod |
 | `05-uptime-kuma/` | Реальный stateful-сервис: PVC, `strategy: Recreate`, Ingress + авто-HTTPS |
 | `06-cloudflare/` | Кластер за прокси: режим Full (strict), восстановление real-IP клиента, продление серта через DNS-01 |
+| `07-n8n-queue-mode/` | Многосервисный stateful: 2 StatefulSet (Postgres, Redis) + main + масштабируемые воркеры, headless Service, initContainer вместо `depends_on`, общий ключ шифрования |
 
 В каждой папке — манифесты и короткий README с сутью шага.
 
@@ -113,6 +117,8 @@ kubectl apply -f 05-uptime-kuma/
 # токен создавать императивно, не из файла — см. 06-cloudflare/README
 kubectl apply -f 06-cloudflare/ingress-nginx-real-ip-configmap.yaml
 kubectl apply -f 06-cloudflare/clusterissuer-dns01-cloudflare.yaml
+
+# многосервисная stateful-нагрузка — свой порядок и свой секрет, см. 07-n8n-queue-mode/README
 ```
 
 ---
