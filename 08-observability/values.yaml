@@ -1,0 +1,162 @@
+# Стек ставится заново каждую сессию - кластер эфемерный.
+# Поэтому конфиг обязан лежать в git, а не собираться флагами --set.
+
+prometheus:
+  prometheusSpec:
+    # Время хранения. На кластере, живущем три часа, смысла почти нет,
+    # но привычка задавать явно - есть, и на постоянном кластере она спасает диск.
+    retention: 7d
+
+    # Размер. ЕДИНСТВЕННАЯ реальная защита диска: local-path не enforce'ит
+    # размер PVC, см. README.
+    retentionSize: 5GiB
+
+    resources:
+      requests:
+        cpu: 200m
+        memory: 800Mi
+      limits:
+        memory: 2Gi
+
+    storageSpec:
+      volumeClaimTemplate:
+        spec:
+          storageClassName: local-path
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 10Gi
+
+alertmanager:
+  alertmanagerSpec:
+    secrets:
+      - telegram-bot
+      # URL пинга dead man's switch. Такой же секрет, как токен: кто его
+      # знает, тот может подделать сигнал живости кластера.
+      - healthchecks-url
+    storage:
+      volumeClaimTemplate:
+        spec:
+          storageClassName: local-path
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 2Gi
+
+  config:
+    route:
+      # Группировка: по имени алерта и namespace. Двадцать упавших подов
+      # одного деплоймента дадут ОДНО сообщение, а не двадцать.
+      group_by: ['alertname', 'namespace']
+      group_wait: 30s        # подождать, вдруг придут соседи по группе
+      group_interval: 5m     # как часто досылать изменения по той же группе
+      repeat_interval: 4h    # как часто напоминать, если так и не починили
+      receiver: telegram
+
+      routes:
+        # Watchdog горит ВСЕГДА, пока жив Prometheus. В Telegram его слать
+        # бессмысленно - он станет фоном, а фон перестают читать.
+        # Его настоящий адресат - dead man's switch СНАРУЖИ кластера: сервис,
+        # который ждёт регулярный сигнал и кричит, когда сигнал ПРОПАЛ.
+        # Изнутри кластера смерть мониторинга заметить нельзя в принципе:
+        # тишина при мёртвом Prometheus и тишина при здоровом кластере -
+        # это один и тот же наблюдаемый факт.
+        #
+        # ПОЧЕМУ ЗДЕСЬ СВОЙ repeat_interval, А НЕ ГЛОБАЛЬНЫЙ.
+        # Глобальные 4h означают "напоминать о незакрытой проблеме раз в
+        # четыре часа" - разумно для человека. Для сторожа это смертельно:
+        # он ждёт пинг каждые несколько минут и при паузе в четыре часа
+        # объявит кластер мёртвым при полностью живом кластере.
+        # Период сторожа и repeat_interval - одна настройка, записанная
+        # в двух местах; задавать их независимо нельзя.
+        - matchers:
+            - alertname="Watchdog"
+          receiver: deadmanswitch
+          group_wait: 0s
+          group_interval: 5m
+          repeat_interval: 5m
+
+    receivers:
+      - name: deadmanswitch
+        webhook_configs:
+          # url_file, а не url - тот же приём, что с bot_token_file.
+          # В git уезжает путь к секрету, а не его значение.
+          - url_file: /etc/alertmanager/secrets/healthchecks-url/url
+            # Сторожу не нужно "resolved": Watchdog не гаснет, пока жив
+            # Prometheus. А если погас - пинги просто прекратятся, и именно
+            # это сторож и ждёт.
+            send_resolved: false
+
+      - name: telegram
+        telegram_configs:
+          - bot_token_file: /etc/alertmanager/secrets/telegram-bot/token
+            # ХРУПКОЕ МЕСТО. id без префикса -100 значит ОБЫЧНАЯ группа.
+            # При повышении до супергруппы (Telegram делает это сам,
+            # например при смене настроек или росте группы) id МЕНЯЕТСЯ
+            # на -100..., и доставка молча ломается. Именно так она и отвалилась
+            # 09.08 с "chat not found (400)". Если повторится - смотреть сюда первым делом.
+            chat_id: <TELEGRAM_CHAT_ID>
+            parse_mode: HTML
+            send_resolved: true          # сообщать и о том, что починилось
+
+
+
+
+
+# На k3s эти компоненты живут внутри одного процесса и отдельных сервисов
+# не имеют. ServiceMonitor'ы к ним создают вечно пустые scrape-пулы -
+# а постоянно красное в интерфейсе учит не смотреть на красное.
+kubeControllerManager:
+  enabled: false
+kubeScheduler:
+  enabled: false
+kubeEtcd:
+  enabled: false
+kubeProxy:
+  enabled: false
+
+
+
+grafana:
+  persistence:
+    enabled: true
+    storageClassName: local-path
+    size: 2Gi
+
+  # Начинаем со STAGING. Prod - только когда сертификат кому-то показывать:
+  # у Let's Encrypt лимит 5 одинаковых сертификатов в неделю, а кластер
+  # пересоздаётся каждую сессию. Упереться в лимит - потерять неделю.
+  ingress:
+    enabled: true
+    ingressClassName: nginx
+    annotations:
+      cert-manager.io/cluster-issuer: letsencrypt-staging
+    hosts:
+      - grafana.example.com
+    tls:
+      - secretName: grafana-tls
+        hosts:
+          - grafana.example.com
+
+  # Grafana строит абсолютные ссылки (редирект после логина, OAuth, снапшоты).
+  # Не зная своего внешнего адреса, она уводит после входа на localhost:3000.
+  grafana.ini:
+    server:
+      root_url: https://grafana.example.com
+
+
+  # Datasource на Loki - КОДОМ, а не кликом (занятие 6).
+  # Добавленный руками в интерфейсе, он умрёт вместе с кластером в тот же
+  # вечер; это ровно тот случай, ради которого конфиг и лежит в git.
+  # Prometheus чарт прописывает себе сам, поэтому здесь только Loki.
+  additionalDataSources:
+    - name: Loki
+      type: loki
+      uid: loki
+      access: proxy
+      # SingleBinary принимает и отдаёт на одном порту, gateway отключён.
+      url: http://loki.monitoring.svc.cluster.local:3100
+      jsonData:
+        # Сколько строк отдавать в Explore. Дефолт 1000; на разборе инцидента
+        # упереться в потолок и не заметить - обычное дело.
+        maxLines: 2000

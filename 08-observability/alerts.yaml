@@ -1,0 +1,70 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: my-rules
+  namespace: monitoring
+  labels:
+    # Оператор подбирает PrometheusRule по метке. Без неё правило создастся,
+    # kubectl скажет "created", и оно НИКОГДА не будет вычисляться.
+    release: kps
+spec:
+  groups:
+    - name: my.rules
+      rules:
+        - alert: PodRestartingTooOften
+          # Порог, который можно защитить: не "перезапустился" (бывает штатно),
+          # а "перезапускался заметно чаще нормы за длинное окно".
+          #
+          # ПОЧЕМУ ОКНО ЧАС, А НЕ 15 МИНУТ (находка занятия 5, замерено).
+          # У CrashLoopBackOff экспоненциальный откат с потолком 5 минут,
+          # поэтому за 15 минут набирается ровно ~3 рестарта. Порог >3 на окне
+          # 15m сел ПРЯМО НА ПЛАТО: 6.25 -> 5.17 -> 3.10 -> 3.10 -> 3.10.
+          # Алерт зажёгся, погас и застрял в pending навсегда при живом
+          # сломанном поде, а колебание вокруг порога вдобавок сбрасывало for:.
+          #
+          # Обобщение шире crashloop: ЛЮБОЙ механизм с откатом, троттлингом
+          # или дедупликацией снижает частоту событий по мере того, как
+          # проблема длится. Порог по частоте тише всего тогда, когда хуже
+          # всего. На окне 1h значение уходит на 10-11, вдвое выше порога.
+          expr: increase(kube_pod_container_status_restarts_total{container!=""}[1h]) > 5
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Под {{ $labels.namespace }}/{{ $labels.pod }} перезапускается"
+            description: "Больше 5 рестартов за час в контейнере {{ $labels.container }}."
+            action: "kubectl describe pod -n {{ $labels.namespace }} {{ $labels.pod }}, затем logs --previous"
+
+        # ЕДИНСТВЕННАЯ РЕАЛЬНАЯ ДЫРА (проверено 20.09.2026).
+        # В чарте 134 алерта, и четыре из пяти тем капстоуна закрыты чужими
+        # правилами: TargetDown, KubeletDown, KubePersistentVolumeFillingUp,
+        # NodeMemoryHighUtilization, NodeFilesystemAlmostOutOfSpace,
+        # KubePodCrashLooping. Своё писать поверх них - двойные оповещения.
+        # А вот сертификаты cert-manager не покрыты ничем: KubeClientCertificate-
+        # Expiration про клиентские сертификаты к API-серверу, не про эти.
+        - alert: CertExpiringSoon
+          # ПРЕДУСЛОВИЕ: метрика появляется только вместе с
+          # cert-manager-servicemonitor.yaml. Без него правило синтаксически
+          # верное, вычисляется, и МОЛЧИТ ВСЕГДА - молчание читается как
+          # "сертификаты в порядке". Сначала сбор, потом правило.
+          #
+          # ПОЧЕМУ 21 ДЕНЬ. Let's Encrypt выдаёт на 90 дней, cert-manager
+          # начинает продлевать примерно за 30. Порог 21 означает: продление
+          # уже провалилось и провалилось около девяти дней назад. Раньше -
+          # ловишь штатное продление и приучаешь себя игнорировать алерт.
+          expr: (certmanager_certificate_expiration_timestamp_seconds - time()) / 86400 < 21
+          # Час, а не минуты: сертификаты меняются редко, зато рестарт
+          # cert-manager не должен порождать всплеск.
+          for: 1h
+          labels:
+            severity: warning
+          annotations:
+            # ВНИМАНИЕ НА exported_namespace, И ЭТО НЕ ОПЕЧАТКА.
+            # У метрики ДВА namespace: namespace = cert-manager (namespace пода,
+            # который отдал метрику, подставлен скрапом) и exported_namespace =
+            # monitoring (namespace самого сертификата). Prometheus не затирает
+            # конфликт, а переименовывает исходную метку в exported_*.
+            # Селектор {namespace="monitoring"} здесь не найдёт НИЧЕГО.
+            summary: "Сертификат {{ $labels.exported_namespace }}/{{ $labels.name }} истекает"
+            description: "Осталось {{ $value | printf \"%.0f\" }} дней. Издатель: {{ $labels.issuer_name }}."
+            action: "kubectl describe certificate -n {{ $labels.exported_namespace }} {{ $labels.name }}; смотреть Events и CertificateRequest - обычно упёрлось в HTTP-01 (DNS не на тот IP, оранжевое облако Cloudflare) или в права токена DNS-01"

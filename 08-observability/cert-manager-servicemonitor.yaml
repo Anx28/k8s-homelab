@@ -1,0 +1,39 @@
+# Сбор метрик cert-manager.
+#
+# ЗАЧЕМ ОТДЕЛЬНЫМ ФАЙЛОМ, А НЕ В ЧАРТЕ cert-manager.
+# У чарта есть свой ключ prometheus.servicemonitor.enabled, и включить его там
+# было бы логичнее. Нельзя: cert-manager ставится стеком platform (Terraform),
+# а тип ServiceMonitor приезжает с kube-prometheus-stack, который ставится ПОЗЖЕ.
+# На чистом кластере make up упал бы на несуществующем типе объекта - тот же
+# корень, что у ClusterIssuer в platform/main.tf: нечто нужно раньше, чем
+# появляется. Поэтому владелец объекта - стек наблюдаемости, который применяется
+# последним, а не платформа.
+#
+# БЕЗ ЭТОГО ФАЙЛА алерт на истечение сертификата - мёртвое правило: метрики
+# certmanager_* в Prometheus нет вообще, правило молчит всегда, и молчание
+# читается как "сертификаты в порядке".
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: cert-manager
+  namespace: monitoring
+  labels:
+    # ОБЯЗАТЕЛЬНО. Prometheus отбирает ServiceMonitor по этой метке
+    # (serviceMonitorSelector чарта). Без неё объект спокойно создастся,
+    # kubectl скажет "created", и он никогда не попадёт в конфиг.
+    release: kps
+spec:
+  # Сам сервис живёт в другом namespace - указываем явно.
+  namespaceSelector:
+    matchNames:
+      - cert-manager
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cert-manager
+      app.kubernetes.io/component: controller
+  endpoints:
+    # Имя порта, а не номер: номер поменяется при обновлении чарта молча,
+    # имя - нет. У сервиса cert-manager порт называется именно так.
+    - port: tcp-prometheus-servicemonitor
+      interval: 60s
+      path: /metrics

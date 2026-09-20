@@ -1,0 +1,133 @@
+# Grafana Alloy - сборщик логов на каждом узле.
+#
+# ПОЧЕМУ НЕ PROMTAIL. Grafana перевела Promtail в LTS 13.02.2025 и объявила
+# End-Of-Life 02.03.2026. Замена - Alloy: единый агент на базе
+# OpenTelemetry Collector, который умеет логи, метрики и трейсы сразу.
+# Для старых конфигов есть `alloy convert`, но здесь конфиг пишется с нуля.
+#
+# ПОЧЕМУ НЕ loki-stack. Чарт grafana/loki-stack (2.10.3) тянет Loki 2.9.3
+# и Promtail внутри - то есть мёртвый сборщик и стек трёхлетней давности.
+# Он до сих пор первый в выдаче поиска; ставить его нельзя.
+
+# DaemonSet, потому что логи лежат на дисках УЗЛОВ, а не в общем хранилище.
+# Один под на узел = один читатель каталога /var/log/pods этого узла.
+controller:
+  type: daemonset
+
+alloy:
+  mounts:
+    # Без этого под просто не увидит логов: каталог хоста в контейнер не попадёт.
+    # Ошибка выглядит не как отказ, а как тишина - целей ноль, всё "работает".
+    varlog: true
+
+  # Файлы в /var/log/pods принадлежат root. Образ Alloy по умолчанию идёт
+  # не под root, и тогда сборщик видит файл, но не может его открыть.
+  # Это ровно та грабля, о которой предупреждает методичка; решена явно,
+  # чтобы не искать её в первый час. Убрать эту строку - и можно посмотреть,
+  # как выглядит отказ по правам (он не похож на отказ).
+  securityContext:
+    runAsUser: 0
+
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      memory: 512Mi
+
+  configMap:
+    create: true
+    content: |
+      // ------------------------------------------------------------------
+      // Конвейер читается сверху вниз: найти -> переименовать -> прочитать
+      // -> разобрать -> отправить. Каждый блок ссылается на предыдущий по
+      // имени, и это не стиль, а настоящий граф зависимостей: Alloy сам
+      // определяет порядок по ссылкам.
+      // ------------------------------------------------------------------
+
+      // 1. Список подов кластера. ЛОГОВ ЗДЕСЬ ЕЩЁ НЕТ - только цели
+      //    и метаданные Kubernetes к ним.
+      discovery.kubernetes "pods" {
+        role = "pod"
+      }
+
+      // 2. Метаданные Kubernetes -> метки Loki.
+      //    Ключевой момент курса: имена меток те же, что у метрик
+      //    (namespace, pod, container). Только поэтому с графика
+      //    в Grafana можно провалиться в логи того же пода.
+      discovery.relabel "pod_logs" {
+        targets = discovery.kubernetes.pods.targets
+
+        rule {
+          source_labels = ["__meta_kubernetes_namespace"]
+          target_label  = "namespace"
+        }
+
+        rule {
+          source_labels = ["__meta_kubernetes_pod_name"]
+          target_label  = "pod"
+        }
+
+        rule {
+          source_labels = ["__meta_kubernetes_pod_container_name"]
+          target_label  = "container"
+        }
+
+        rule {
+          source_labels = ["__meta_kubernetes_pod_node_name"]
+          target_label  = "node"
+        }
+
+        // Путь к файлу вычисляется из метаданных, а не задаётся руками.
+        // Раскладка kubelet: /var/log/pods/<ns>_<pod>_<uid>/<container>/0.log
+        // Отсюда шаблон "*<uid>/*.log": звёздочка слева съедает "<ns>_<pod>_".
+        rule {
+          source_labels = ["__meta_kubernetes_pod_uid", "__meta_kubernetes_pod_container_name"]
+          separator     = "/"
+          action        = "replace"
+          replacement   = "/var/log/pods/*$1/*.log"
+          target_label  = "__path__"
+        }
+      }
+
+      // 3. Раскрыть шаблон в конкретные файлы.
+      //    Фильтр по узлу не нужен и это не упущение: глоб считается
+      //    по ЛОКАЛЬНОЙ файловой системе, поэтому под на узле A физически
+      //    не найдёт файлы подов узла B. DaemonSet делит работу сам.
+      local.file_match "pod_logs" {
+        path_targets = discovery.relabel.pod_logs.output
+      }
+
+      // 4. Читать и следить за дописыванием.
+      loki.source.file "pod_logs" {
+        targets    = local.file_match.pod_logs.targets
+        forward_to = [loki.process.pod_logs.receiver]
+      }
+
+      // 5. Разобрать формат CRI. Сырая строка на диске выглядит так:
+      //      2026-09-15T08:01:02.123456789Z stdout F сама строка приложения
+      //    Без stage.cri в Loki уедет вся эта конструкция целиком, включая
+      //    время сбора вместо времени события - и поиск по времени начнёт врать.
+      loki.process "pod_logs" {
+        forward_to = [loki.write.default.receiver]
+
+        stage.cri {}
+      }
+
+      // 6. Отправить. Loki в SingleBinary принимает напрямую, без gateway.
+      loki.write "default" {
+        endpoint {
+          url = "http://loki.monitoring.svc.cluster.local:3100/loki/api/v1/push"
+        }
+      }
+
+      // 7. Собственные метрики Alloy отдаются на :12345/metrics.
+      //    Сборщик логов - тоже компонент, который может молча умереть.
+
+# Метрики самого сборщика - в тот же Prometheus.
+# Метка release: kps обязательна, иначе ServiceMonitor создастся и будет
+# проигнорирован: kube-prometheus-stack подбирает мониторы по ней.
+serviceMonitor:
+  enabled: true
+  additionalLabels:
+    release: kps
